@@ -3,9 +3,9 @@
 `rctc_cash.py` edits the park cash inside RCT Classic save files (`.sv6`) that were exported
 from an iPad, and rebuilds them so the game loads them. Works for any park/scenario.
 
-**Proven in practice:** a patched save (variant "A" of this pipeline) was copied back to an
-iPad and loaded with $1,000,000. Patches also refresh RCT2's loan-settings hash — the
-missing refresh was what made purchases turn the balance negative.
+**Proven in practice:** a patched save copied back to an iPad loads with $1,000,000 and
+purchases keep the patched balance. The previously missing piece was RCT2's loan-settings
+hash, which the patch now refreshes; without it the game turns cash negative.
 
 ## Usage
 
@@ -14,28 +14,32 @@ python rctc_cash.py <folder>                     patch the save(s) in <folder>  
 python rctc_cash.py <folder> --park <name>       pick a park when the folder holds several saves
 python rctc_cash.py <file.sv6>                   patch one save file
 python rctc_cash.py <folder> --cash 5000         target $5,000 instead
-python rctc_cash.py <file.sv6> --verify          inspect a save, change nothing
+python rctc_cash.py <file.sv6> --verify          inspect; checks cash copies + loan hash
 python rctc_cash.py <folder> --out DIR           choose output location (default ./patched)
 ```
 
 **Workflow with multiple parks.** The iPad's documents folder holds every park as its own
-`.sv6`, plus three files **shared by all saves**: `games.idx` (a save-history log),
-`game.cfg` and `rctcclouddata.bin`. To edit one park you only need to export **4 files**:
-that park's `.sv6` plus the three companions — the other parks' `.sv6` files are never
-needed locally and are never copied back (the patch doesn't touch them). Export into one
-folder per session; never mix companions from different sessions. Run the tool on the
-folder — with several `.sv6` present, select by `--park` (case-insensitive part of the file
-name) or interactively. The output folder (`patched/<name>/`) contains the patched `.sv6`
-plus untouched copies of the companions; copy **all 4 files** back to the iPad, replacing
-the originals. The patched save reflects the park exactly as it was at export time. Other
-parks are unaffected, but if you saved new games on the iPad since the export, copying back
-the older `games.idx` overwrites the newer one — in that case copying back only the patched
-`.sv6` (leaving the iPad's companion files) should also work, since `games.idx` is not
-content-verified; replacing all 4 is the fully tested path. Keep the export folder as a
-backup to revert.
+`.sv6`, plus companion/index files **shared by all saves**. Their names vary by game
+version: older exports have `games.idx` (a save-history log), `game.cfg` and
+`rctcclouddata.bin`; newer ones use `plugin.idx`, `records.idx` and `tracks.idx` instead.
+Export that park's `.sv6` plus whichever companions are present — the other parks' `.sv6`
+files are never needed locally and are never copied back (the patch doesn't touch them).
+Export into one folder per session; never mix companions from different sessions. Run the
+tool on the folder — with several `.sv6` present, select by `--park` (case-insensitive part
+of the file name) or interactively. The output folder (`patched/<name>/`) contains the
+patched `.sv6` plus untouched copies of every companion that was present; copy **all files**
+from it back to the iPad, replacing the originals. The patched save reflects the park
+exactly as it was at export time. Other parks are unaffected, but if you saved new games on
+the iPad since the export, copying back the older `games.idx` overwrites the newer one — in
+that case copying back only the patched `.sv6` (leaving the iPad's companion files) should
+also work, since `games.idx` is not content-verified; replacing the save plus companions is
+the fully tested path. Keep the export folder as a backup to revert.
 
 The originals on the PC are never modified. Money limits: stored as money32 in dimes
-(tenths), so cash can be $0 – $214,748,364.
+(tenths), so `--cash` must be $0 – $214,748,364.
+
+`--verify` exits non-zero if the checksum is broken, the loan hash is stale, or the
+redundant cash copies disagree.
 
 Requires Python 3.8+, standard library only.
 
@@ -43,7 +47,7 @@ Requires Python 3.8+, standard library only.
 
 The save is **not encrypted**. It is RCT2's "chunked sawyer" container with RCT Classic
 extensions. Cross-checked against OpenRCT2 (S6Importer / SawyerCoding / RCT2.h, develop
-branch) and verified byte-for-byte against 6 real saves (decode → re-encode round-trip is
+branch) and verified byte-for-byte on real iPad exports (decode → re-encode round-trip is
 byte-identical for every chunk).
 
 ### Container
@@ -56,7 +60,7 @@ byte-identical for every chunk).
 [chunk] elapsed        16 B: ElapsedMonths u16, CurrentDay u16, ScenarioTicks u32,
                        ScenarioSrand0 u32, ScenarioSrand1 u32
 [chunk] tiles          tile elements, VARIABLE decoded size (loader zero-fills to 0x180000)
-[chunk] rest           3,048,816 B = 4 + 10000*256 + 488,816 (game state, see below)
+[chunk] rest           3,048,816 B = 10000*256 + 488,816 (game state, see below)
 [chunk] t1             262,916 B RCTC extension (per-tile data, constant decoded size)
 [chunk] t2             802 B RCTC metadata block (see below)
 [raw]   preview        ~150 KB RLE screenshot, part of the container's tail
@@ -64,9 +68,13 @@ byte-identical for every chunk).
 [u32]   checksum       = sum of ALL preceding bytes (incl. the magic) mod 2^32
 ```
 
+`488,816` is OpenRCT2's `postEntitiesSize`; it includes the 4-byte
+`NextFreeTileElementPointerIndex` that precedes the entity array.
+
 Chunk header = 5 bytes: `encoding:u8 + length:u32le`, length is the **compressed** size.
-Encodings: `0` none, `1` RLE, `2` RLE+repeat, `3` rotate (`rol8` per byte with code cycling
-1,3,5,7; decode applies `ror8`).
+Encodings: `0` none, `1` RLE, `2` RLE + string compression (back-references into the
+already-decoded output), `3` rotate (`rol8` per byte with code cycling 1,3,5,7; decode
+applies `ror8`).
 
 RLE: marker `< 0x80` → `marker+1` literal bytes follow; marker `>= 0x80` → `(257-marker)`
 copies of the next byte.
@@ -86,7 +94,7 @@ correctly but produce different bytes; the caps above reproduce the game's outpu
 0x01 u8   ClassicFlag     0x07 on the tested saves; 0xF would mean 15000 entities
 0x02 u16  NumPackedObjects
 0x04 u32  Version         120002
-0x08 u32  MagicNumber     0x0003C323
+0x08 u32  MagicNumber     0x00033C23
 0x0C      pad (0x14)
 ```
 
@@ -100,18 +108,19 @@ cash    = rol32(stored ^ 0xF4EC9621, 13)
 ```
 
 Inside the decoded `rest` chunk (offsets for ClassicFlag != 0xF, i.e. 10000 entities;
-with 0xF everything shifts up by 0x200000). All offsets are relative to `gInitialCash`
-(0x271024):
+with 0xF the base moves up by 0x138800 because the entity array grows from 10000 to
+15000 entries). All offsets are relative to `gInitialCash`, whose base offset is
+0x271024 for 10000 entities:
 
-| offset       | field                       | RCT2 address |
-|--------------|-----------------------------|--------------|
-| 0x271024     | gInitialCash (plain)        | 0x013573DC   |
-| 0x271028     | gBankLoan (plain)           | 0x013573E0   |
-| +0x0D14      | gMaxBankLoan (plain)        | 0x013580F0   |
-| +0x1160      | gParkValue (plain)          | 0x0135853C   |
-| +0x1370      | gCompanyValue (plain)       | 0x0135874C   |
-| +0x13E8      | gBankLoanHash               | 0x013587C4   |
-| +0x141C      | **gCash (obfuscated)**      | 0x013587F8   |
+| offset   | field                       | RCT2 address |
+|----------|-----------------------------|--------------|
+| +0x0000  | gInitialCash (plain)        | 0x013573DC   |
+| +0x0004  | gBankLoan (plain)           | 0x013573E0   |
+| +0x0D14  | gMaxBankLoan (plain)        | 0x013580F0   |
+| +0x1160  | gParkValue (plain)          | 0x0135853C   |
+| +0x1370  | gCompanyValue (plain)       | 0x0135874C   |
+| +0x13E8  | gBankLoanHash               | 0x013587C4   |
+| +0x141C  | **gCash (obfuscated)**      | 0x013587F8   |
 
 `gCompanyValue = gCash + gParkValue - gBankLoan`; it is normally recalculated by the
 game, but the patcher keeps it coherent so the save list and finance window agree.
@@ -143,7 +152,7 @@ Inside the decoded `t2` metadata chunk (RCT Classic-specific, present in every t
 | offset | field                              |
 |--------|------------------------------------|
 | 0x00   | u16 elapsed months (elapsed chunk) |
-| 0x02   | u16 current day (elapsed chunk)    |
+| 0x02   | u16 current day (from elapsed)     |
 | 0x04   | u32 park flags                     |
 | 0x0C   | u32 park size                      |
 | 0x10   | u16 map size (128)                 |
@@ -171,8 +180,9 @@ and t2, and the loan hash in rest. The loan and maximum loan are left alone.
   hash/checksum candidates over any region reproduced the appended values, and cracking it
   turned out to be unnecessary. Keep it from the same export as the .sv6.
 - `rctcclouddata.bin` (112 B: random bytes + generated pattern tables) and `game.cfg`
-  (2618 B, two moving bytes) are not part of .sv6 verification. Keep them from the same
-  export; they are copied along unchanged.
+  (2618 B, two moving bytes) are not part of .sv6 verification. Newer game builds ship
+  `plugin.idx`, `records.idx` and `tracks.idx` instead. Keep whichever companions the
+  export has from the same session; the patcher copies them along unchanged.
 
 ## If the game updates
 
@@ -185,7 +195,8 @@ Things likely to change, and where to re-check:
    HMAC-with-cloud-data, salted and chain-mode variants, over raw file and decoded chunks).
    Faster path: lift the routine from the decrypted app binary.
 2. **Version/MagicNumber changes** (S6Header 0x04/0x08) — layout probably still the same;
-   confirm the chunk sequence and the rest-chunk size formula (`4 + N*256 + 488816`).
+   confirm the chunk sequence and the rest-chunk size formula (`N*256 + 488816`, where
+   488816 includes the 4-byte prefix).
 3. **Entity count / ClassicFlag** — offsets in `find_cash()` derive from it; if a future
    save uses another ClassicFlag, add its entity count there.
 4. **t2 metadata layout** — the patcher assumes cash at 0x12/0x16 and company value at
@@ -203,6 +214,8 @@ Things likely to change, and where to re-check:
 
 ```
 rctc_cash.py   the tool (patcher + verifier)
-v1..v6/        six real iPad exports used to verify the format (Forest Frontiers, 2026)
 README.md      this file
 ```
+
+Save exports and patch output are not tracked: use e.g. `edited/` for a sample export and
+`patched/` for the default output folder.

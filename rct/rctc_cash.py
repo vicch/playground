@@ -2,9 +2,10 @@
 """
 RCT Classic (iOS) park cash patcher.
 
-Edits the cash value inside RCT Classic save files (.sv6) exported from an iPad and
-rebuilds the file so the game loads it. Works for any park and any scenario, and for
-folders containing several park saves at once.
+Edits the park cash inside RCT Classic save files (.sv6) exported from an iPad and
+rebuilds the file so the game loads it. It also refreshes the derived company value and
+RCT2's loan-settings hash, which the game checks to detect edited saves. Works for any
+park and any scenario, and for folders containing several park saves at once.
 
 Requires Python 3.8+, standard library only. The original files are NEVER modified.
 
@@ -15,23 +16,30 @@ TYPICAL WORKFLOW (one park or many - the steps are the same)
 1. EXPORT from the iPad
 
    The game's documents folder (visible via iTunes File Sharing / iMazing) contains
-   every park's save as its own .sv6 file, plus three SHARED companion files used by
-   all saves at once. Export the .sv6 you want to edit together with the companions:
+   every park's save as its own .sv6 file, plus companion/index files shared by all
+   saves. Their names vary by game version; the tool copies whichever of these are
+   present, unchanged:
+
+       games.idx, game.cfg, rctcclouddata.bin,
+       plugin.idx, records.idx, tracks.idx
+
+   Export the .sv6 you want to edit together with the companions:
 
        iPad  ->  ./saves/2026-09-08/
                    Diamond Heights.sv6        <- one .sv6 per park/save
                    Forest Frontiers.sv6
                    games.idx                  <- shared by ALL parks (save history)
-                   game.cfg                   <- shared settings
-                   rctcclouddata.bin          <- shared
+                   plugin.idx                 <- shared; newer builds use these
+                   records.idx                <-   in place of game.cfg /
+                   tracks.idx                 <-   rctcclouddata.bin
 
    Keep one folder per export session and never mix companion files from different
    sessions - they are a snapshot of the iPad's state at export time.
 
-   You do NOT need to export the other parks' .sv6 files. Editing one park takes
-   exactly 4 files: that park's .sv6 plus the three shared companions. The other
-   parks stay on the iPad untouched and play no role in the patch - do not copy
-   them back (they are not part of the patch output and do not change).
+   You do NOT need to export the other parks' .sv6 files. Editing one park takes that
+   park's .sv6 plus the shared companions. The other parks stay on the iPad untouched
+   and play no role in the patch - do not copy them back (they are not part of the
+   patch output and do not change).
 
 2. PATCH on the PC (originals stay untouched)
 
@@ -43,26 +51,28 @@ TYPICAL WORKFLOW (one park or many - the steps are the same)
 
        ./patched/Forest Frontiers/
            Forest Frontiers.sv6      <- the patched save (same filename as exported)
-           games.idx                 <- untouched copies of the companion files
-           game.cfg                     from the SAME export session
-           rctcclouddata.bin
+           <companions>              <- untouched copies of every companion that was
+                                        present in the same export session (names vary:
+                                        games.idx / game.cfg / rctcclouddata.bin or
+                                        plugin.idx / records.idx / tracks.idx)
 
 3. COPY BACK to the iPad
 
    Copy ALL files from the output folder into the game's documents folder, replacing
-   the originals: the patched .sv6 plus the three companion files. The park is
-   identified by the data inside the save (the load list shows the name stored in
-   the .sv6), so the filename stays as it was.
+   the originals: the patched .sv6 plus its companion files. The park is identified
+   by the data inside the save (the load list shows the name stored in the .sv6), so
+   the filename stays as it was.
 
    Notes for multi-park users:
    - Only the park you patched is affected; other parks' .sv6 files are untouched.
    - The patched save reflects the park exactly as it was AT EXPORT TIME. Anything
      played on the iPad after exporting is not in it.
    - If you have saved games on the iPad since the export, copying back the older
-     games.idx overwrites the newer one. Replacing all 4 files is the fully tested
-     path; copying back ONLY the patched .sv6 (leaving the iPad's own companion
-     files) also works in practice because games.idx is not content-verified - but
-     if the park then fails to appear in the load list, fall back to all 4 files.
+     games.idx overwrites the newer one. Replacing the save plus all companions is
+     the fully tested path; copying back ONLY the patched .sv6 (leaving the iPad's
+     own companion files) also works in practice because games.idx is not
+     content-verified - but if the park then fails to appear in the load list, fall
+     back to the full set.
    - To revert a patch, copy the original .sv6 from your export folder back instead.
 
 
@@ -71,12 +81,17 @@ QUICK REFERENCE
   python rctc_cash.py <folder>                     patch, $1,000,000 (picks/asks if several)
   python rctc_cash.py <folder> --park <name>       patch a specific park from a multi-save folder
   python rctc_cash.py <file.sv6>                   patch a single save file
-  python rctc_cash.py <folder> --cash 5000         target $5,000 instead (max $214,748,364)
-  python rctc_cash.py <file.sv6> --verify          inspect a save without changing anything
+  python rctc_cash.py <folder> --cash 5000         target $5,000 instead ($0-$214,748,364)
+  python rctc_cash.py <file.sv6> --verify          inspect; checks cash copies + loan hash
   python rctc_cash.py <folder> --out DIR           write output into DIR (default ./patched)
   python rctc_cash.py patched/<name>/<file> --verify   re-check a patched result
 
-Exit codes: 0 success / verified OK; 1 errors (bad arguments, broken file, user abort).
+The patch also refreshes gBankLoanHash, RCT2's anti-cheat signature over the loan
+settings. Without it the game eventually turns cash negative (typically -initial_cash),
+so purchases appear to subtract from a large negative balance.
+
+Exit codes: 0 success / verified OK; 1 errors (bad arguments, broken file or checksum,
+stale loan hash, mismatched cash copies, user abort).
 Format details, field offsets and update-resilience notes: see README.md.
 """
 import argparse
@@ -91,6 +106,12 @@ MONEY_XOR = 0xF4EC9621
 MONEY_ROT = 13
 LOAN_HASH_SEED = 0x70093A
 TRAILER = b"RC201100"
+
+# Companion/index files copied unchanged into the output folder when present.
+# Names differ between game versions; older exports have the first three, newer
+# ones use plugin.idx / records.idx / tracks.idx.
+COMPANIONS = ("games.idx", "game.cfg", "rctcclouddata.bin",
+              "plugin.idx", "records.idx", "tracks.idx")
 
 # Offsets inside the decoded 'rest' chunk, relative to gInitialCash (see README.md).
 OFF_CURRENT_LOAN  = 0x0004
@@ -259,7 +280,7 @@ def rebuild_sv6(chunks, preview):
     return bytes(out) + struct.pack("<I", sum(out) & 0xFFFFFFFF)
 
 def find_cash(chunks):
-    """Structural cash offsets inside the decoded 'rest' chunk (see README.md)."""
+    """Return (gInitialCash, gBankLoan, gCash) offsets in the decoded 'rest' chunk."""
     d = dict((name, dec) for name, _e, _r, dec in chunks)
     classic = d["header"][1]
     n_entities = 15000 if classic == 0xF else 10000
@@ -267,6 +288,7 @@ def find_cash(chunks):
     return init_cash, init_cash + OFF_CURRENT_LOAN, init_cash + OFF_CASH
 
 def read_cash(chunks):
+    """Decode the money fields and cross-check the redundant cash copies."""
     d = dict((name, dec) for name, _e, _r, dec in chunks)
     init_off, _loan_off, _gcash_off = find_cash(chunks)
     rest = d["rest"]
@@ -384,6 +406,8 @@ def main():
             sys.exit(1)
         sys.exit(0 if ok else 1)
 
+    if args.cash < 0:
+        raise SystemExit("ERROR: cash cannot be negative")
     if args.cash * 10 > 0x7FFFFFFF:
         raise SystemExit("ERROR: cash exceeds money32 limit ($214,748,364)")
     new_cash = args.cash * 10
@@ -445,7 +469,7 @@ def main():
         n += 1
     outdir.mkdir(parents=True)
     (outdir / sv6.name).write_bytes(patched)
-    for f in ("games.idx", "game.cfg", "rctcclouddata.bin"):
+    for f in COMPANIONS:
         if (src_dir / f).exists():
             shutil.copy2(src_dir / f, outdir / f)
 
