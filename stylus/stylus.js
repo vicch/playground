@@ -2,61 +2,99 @@
   const fontFaces = `
     @font-face {
       font-family: "MyFont";
+      font-weight: 400;
       unicode-range: U+00-024F;
-      src: local("BarlowCondensed-Regular");
-      src: local("RobotoCondensed-Regular");
       src: local("Helvetica Condensed");
-      src: local("AvenirNextCondensed-Regular");
       src: local("FFGoodProNarr-News");
+      src: local("UniversLTStd-Cn");
     }
+    /* Bold Latin face. The browser picks 400 vs 700 from the computed font-weight,
+       so headings, strong, th and site-defined weights need no selectors. */
     @font-face {
       font-family: "MyFont";
+      font-weight: 700;
+      unicode-range: U+00-024F;
+      src: local("Helvetica Condensed Bold");
+      src: local("FFGoodProNarr-Bold");
+      src: local("UniversLTStd-BoldCn");
+    }
+    /* Single-weight faces are declared once per weight (400 and 700), never as a
+       "400 700" range. Chrome picks the face by weight before it filters by
+       unicode-range, so a range face wins the 400 match and the Latin 400 face above
+       is never used (Latin falls back to the default serif). Faces with identical
+       weight descriptors are merged, so each weight forms one face across all ranges. */
+    @font-face {
+      font-family: "MyFont";
+      font-weight: 400;
       unicode-range: U+4E00-9FFF;
       src: local("Heiti SC Medium");
     }
     @font-face {
       font-family: "MyFont";
+      font-weight: 700;
+      unicode-range: U+4E00-9FFF;
+      src: local("Heiti SC Medium");
+    }
+    @font-face {
+      font-family: "MyFont";
+      font-weight: 400;
       unicode-range: U+3040-30FF;
       src: local("Osaka");
     }
     @font-face {
       font-family: "MyFont";
+      font-weight: 700;
+      unicode-range: U+3040-30FF;
+      src: local("Osaka");
+    }
+    @font-face {
+      font-family: "MyFont";
+      font-weight: 400;
+      unicode-range: U+E000-F8FF;
+      src: local("Font Awesome 5 Pro");
+    }
+    @font-face {
+      font-family: "MyFont";
+      font-weight: 700;
       unicode-range: U+E000-F8FF;
       src: local("Font Awesome 5 Pro");
     }
 
     @font-face {
-      font-family: "MyFontBold";
+      font-family: "MyFontSrc";
+      font-weight: 400;
       unicode-range: U+00-024F;
-      src: local("BarlowCondensed-Bold");
-      src: local("RobotoCondensed-Bold");
-      src: local("Helvetica Condensed Bold");
-      src: local("AvenirNextCondensed-DemiBold");
-      src: local("FFGoodProNarr-Bold");
+      src: local("Iosevka Condensed");
+      src: local("BerkeleyMono-UltraCondensed");
     }
     @font-face {
-      font-family: "MyFontBold";
+      font-family: "MyFontSrc";
+      font-weight: 700;
+      unicode-range: U+00-024F;
+      src: local("Iosevka Condensed");
+      src: local("BerkeleyMono-UltraCondensedBd");
+    }
+    @font-face {
+      font-family: "MyFontSrc";
+      font-weight: 400;
       unicode-range: U+4E00-9FFF;
       src: local("Heiti SC Medium");
     }
     @font-face {
-      font-family: "MyFontBold";
+      font-family: "MyFontSrc";
+      font-weight: 700;
+      unicode-range: U+4E00-9FFF;
+      src: local("Heiti SC Medium");
+    }
+    @font-face {
+      font-family: "MyFontSrc";
+      font-weight: 400;
       unicode-range: U+3040-30FF;
       src: local("Osaka");
     }
-
     @font-face {
       font-family: "MyFontSrc";
-      unicode-range: U+00-024F;
-      src: local("Iosevka Condensed");
-    }
-    @font-face {
-      font-family: "MyFontSrc";
-      unicode-range: U+4E00-9FFF;
-      src: local("Heiti SC Medium");
-    }
-    @font-face {
-      font-family: "MyFontSrc";
+      font-weight: 700;
       unicode-range: U+3040-30FF;
       src: local("Osaka");
     }
@@ -70,37 +108,28 @@
       font-family: MyFont !important;
     }
 
-    /* Bold */
-    h1, h2, h3, h4, h5, h6,
-    b, strong, em, th,
-    [class*="bold" i],
-    [class*="heading" i],
-    [style*="font-weight:6"],
-    [style*="font-weight:7"],
-    [style*="font-weight:8"],
-    [style*="font-weight:9"],
-    [style*="font-weight: 6"],
-    [style*="font-weight: 7"],
-    [style*="font-weight: 8"],
-    [style*="font-weight: 9"] {
-      font-family: MyFontBold !important;
+    /* Bold comes from the weight-aware MyFont faces, driven by computed font-weight.
+       Only em needs a rule, since the faces have no italic. */
+    em {
+      font-weight: 700;
     }
 
-    /* Monospace / code, across the common editors. Replaces the per-site code rules. */
+    /* Monospace / code, across the common editors. Replaces the per-site code rules.
+       Exact tag and class selectors only: the engine can reject "X *" by checking
+       ancestor tags and classes, which it cannot do for [class*="..."] substrings. */
     code, code *,
     pre, pre *,
     kbd, samp, tt, xmp,
     [style*="monospace"],
-    [class*="monospace" i],
-    [class*="hljs"],
+    .monospace,
+    .hljs, .hljs *,
     .monaco-editor .view-line,
     .monaco-editor .view-line *,
-    [class*="CodeMirror"] *,
-    [class*="cm-content"] *,
-    [class*="cm-line"] *,
-    [class*="ace_"],
-    [class*="code-block" i] *,
-    [class*="codeblock" i] * {
+    .CodeMirror, .CodeMirror *,
+    .cm-content, .cm-content *,
+    .ace_editor, .ace_editor *,
+    .code-block *,
+    .codeblock * {
       font-family: MyFontSrc !important;
       font-variant-ligatures: none;
     }
@@ -160,10 +189,10 @@
         font-family: MyFont !important;
       }
       .heading1, .heading2, .heading3, .heading4, .heading5, .heading6 {
-        font-family: MyFontBold !important;
+        font-weight: 700 !important;
       }
     `,
-    
+
     "google.com": `
       .material-icons-extended {
         font-family: "Material Icons Extended" !important;
@@ -187,11 +216,13 @@
     "weread.qq.com": `
       @font-face {
         font-family: "MyFont";
+        font-weight: 400;
         unicode-range: U+4E00-9FFF;
         src: local("FZSong III-Z05");
       }
       @font-face {
-        font-family: "MyFontBold";
+        font-family: "MyFont";
+        font-weight: 700;
         unicode-range: U+4E00-9FFF;
         src: local("FZSong III-Z05");
       }
