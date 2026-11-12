@@ -4,7 +4,8 @@
 from an iPad, and rebuilds them so the game loads them. Works for any park/scenario.
 
 **Proven in practice:** a patched save (variant "A" of this pipeline) was copied back to an
-iPad and loaded with $1,000,000.
+iPad and loaded with $1,000,000. Patches also refresh RCT2's loan-settings hash — the
+missing refresh was what made purchases turn the balance negative.
 
 ## Usage
 
@@ -99,28 +100,62 @@ cash    = rol32(stored ^ 0xF4EC9621, 13)
 ```
 
 Inside the decoded `rest` chunk (offsets for ClassicFlag != 0xF, i.e. 10000 entities;
-with 0xF everything shifts up by 0x200000):
+with 0xF everything shifts up by 0x200000). All offsets are relative to `gInitialCash`
+(0x271024):
 
-| offset     | field                       | RCT2 address |
-|------------|-----------------------------|--------------|
-| 0x271024   | gInitialCash (plain)        | 0x013573DC   |
-| 0x271028   | gBankLoan (plain)           | 0x013573E0   |
-| 0x272440   | **gCash (obfuscated)** = 0x271024 + 5148 | 0x013587F8 |
+| offset       | field                       | RCT2 address |
+|--------------|-----------------------------|--------------|
+| 0x271024     | gInitialCash (plain)        | 0x013573DC   |
+| 0x271028     | gBankLoan (plain)           | 0x013573E0   |
+| +0x0D14      | gMaxBankLoan (plain)        | 0x013580F0   |
+| +0x1160      | gParkValue (plain)          | 0x0135853C   |
+| +0x1370      | gCompanyValue (plain)       | 0x0135874C   |
+| +0x13E8      | gBankLoanHash               | 0x013587C4   |
+| +0x141C      | **gCash (obfuscated)**      | 0x013587F8   |
 
-In every pristine save `gInitialCash == gCash`; the patcher sets both.
+`gCompanyValue = gCash + gParkValue - gBankLoan`; it is normally recalculated by the
+game, but the patcher keeps it coherent so the save list and finance window agree.
+
+### The loan-settings hash (why a naive cash edit breaks)
+
+RCT2 stores an anti-cheat signature over the loan settings at `gBankLoanHash`. The game
+recomputes it as (`finance_update_loan_hash`, seed `0x70093A`):
+
+```
+v = 0x70093A - gInitialCash
+v = ror32(v, 5)
+v = v - gBankLoan
+v = ror32(v, 7)
+v = v + gMaxBankLoan
+v = ror32(v, 3)
+```
+
+Vanilla RCT2 / RCT Classic verifies it. If the stored hash does not match the current
+`gInitialCash` / `gBankLoan` / `gMaxBankLoan`, the cheat detection eventually kicks in
+and the park's cash turns negative (typically exactly `-gInitialCash`), so every purchase
+appears to subtract from `-gInitialCash`. Editing `gInitialCash` (even just to raise the
+cash) without refreshing this hash produces exactly that bug; OpenRCT2 hit the same issue
+when importing RCT1 saves. The patcher now recomputes and writes the hash, so the save
+stays legitimate. `--verify` reports a `MISMATCH` when it is stale.
 
 Inside the decoded `t2` metadata chunk (RCT Classic-specific, present in every tested save):
 
-| offset | field                          |
-|--------|--------------------------------|
-| 0x02   | u16 guest count                |
-| 0x12   | cash, plain money32            |
-| 0x16   | cash, obfuscated (same formula)|
-| 0x1A   | loan, plain money32            |
-| 0x26   | park name, zero-terminated     |
-| 0x126  | scenario file name ("...​.sea") |
+| offset | field                              |
+|--------|------------------------------------|
+| 0x00   | u16 elapsed months (elapsed chunk) |
+| 0x02   | u16 current day (elapsed chunk)    |
+| 0x04   | u32 park flags                     |
+| 0x0C   | u32 park size                      |
+| 0x10   | u16 map size (128)                 |
+| 0x12   | cash, plain money32                |
+| 0x16   | cash, obfuscated (same formula)    |
+| 0x1A   | loan, plain money32                |
+| 0x22   | company value, plain money32       |
+| 0x26   | park name, zero-terminated         |
+| 0x126  | scenario file name ("...​.sea")     |
 
-The patcher updates cash in all four places (rest ×2, t2 ×2). The loan is left alone.
+The patcher updates cash in all four places (rest ×2, t2 ×2), the company value in rest
+and t2, and the loan hash in rest. The loan and maximum loan are left alone.
 
 ### Integrity mechanisms
 
@@ -153,12 +188,16 @@ Things likely to change, and where to re-check:
    confirm the chunk sequence and the rest-chunk size formula (`4 + N*256 + 488816`).
 3. **Entity count / ClassicFlag** — offsets in `find_cash()` derive from it; if a future
    save uses another ClassicFlag, add its entity count there.
-4. **t2 metadata layout** — the patcher assumes cash at 0x12/0x16; `read_cash` already
-   cross-checks the pair (plaintext vs obfuscated must agree) and will warn loudly.
-5. **Encoder caps or checksum placement** — if new saves fail the round-trip check, compare
+4. **t2 metadata layout** — the patcher assumes cash at 0x12/0x16 and company value at
+   0x22; `read_cash` cross-checks the plain/obfuscated cash pair and reports a mismatch.
+5. **Loan-settings hash** — if a future game changes the seed (`0x70093A`), rotate amounts
+   (5/7/3) or includes another field, `--verify` will start reporting `loan hash MISMATCH`
+   on known-good saves. Re-derive it from the game or OpenRCT2's `GetLoanHash()` /
+   `finance_update_loan_hash()`.
+6. **Encoder caps or checksum placement** — if new saves fail the round-trip check, compare
    re-encoded chunks against the original (`roundtrip` logic is inside `parse`/`rebuild`);
    tune `RUNCAP`/`LITCAP` and locate the trailer magic before assuming.
-6. **Trailer magic** — if `"RC201100"` changes, update `TRAILER`.
+7. **Trailer magic** — if `"RC201100"` changes, update `TRAILER`.
 
 ## Project layout
 

@@ -89,7 +89,16 @@ RUNCAP = 127          # sawyer RLE encoder limits, must match the game's writer
 LITCAP = 126
 MONEY_XOR = 0xF4EC9621
 MONEY_ROT = 13
+LOAN_HASH_SEED = 0x70093A
 TRAILER = b"RC201100"
+
+# Offsets inside the decoded 'rest' chunk, relative to gInitialCash (see README.md).
+OFF_CURRENT_LOAN  = 0x0004
+OFF_MAXIMUM_LOAN  = 0x0D14
+OFF_PARK_VALUE    = 0x1160
+OFF_COMPANY_VALUE = 0x1370
+OFF_LOAN_HASH     = 0x13E8
+OFF_CASH          = 0x141C
 
 # ---------------------------------------------------------------- money32 helpers
 
@@ -103,6 +112,20 @@ def ror32(x, n): return ((x >> n) | (x << (32 - n))) & 0xFFFFFFFF
 def rol32(x, n): return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
 def ror8(x, n): return ((x >> n) | (x << (8 - n))) & 0xFF
 def rol8(x, n): return ((x << n) | (x >> (8 - n))) & 0xFF
+
+def compute_loan_hash(initial_cash, loan, max_loan):
+    """RCT2's finance_update_loan_hash(): anti-cheat signature over the loan settings.
+
+    Vanilla RCT2/RCT Classic verifies this and, when it does not match, eventually
+    turns the park's cash negative (usually -initial_cash). Any edit to gInitialCash,
+    gBankLoan or gMaxBankLoan must refresh it.
+    """
+    v = (LOAN_HASH_SEED - initial_cash) & 0xFFFFFFFF
+    v = ror32(v, 5)
+    v = (v - loan) & 0xFFFFFFFF
+    v = ror32(v, 7)
+    v = (v + max_loan) & 0xFFFFFFFF
+    return ror32(v, 3)
 
 # ---------------------------------------------------------------- sawyer chunk codec
 
@@ -241,20 +264,35 @@ def find_cash(chunks):
     classic = d["header"][1]
     n_entities = 15000 if classic == 0xF else 10000
     init_cash = 4 + n_entities * 256 + 12 + 12 + 2 + 2 + 4
-    return init_cash, init_cash + 4, init_cash + 5148   # gInitialCash, loan, gCash
+    return init_cash, init_cash + OFF_CURRENT_LOAN, init_cash + OFF_CASH
 
 def read_cash(chunks):
     d = dict((name, dec) for name, _e, _r, dec in chunks)
-    init_off, loan_off, gcash_off = find_cash(chunks)
+    init_off, _loan_off, _gcash_off = find_cash(chunks)
     rest = d["rest"]
     t2 = d["t2"]
     name_end = t2.find(b"\x00", 0x26)
+    initial_cash = struct.unpack_from("<i", rest, init_off)[0]
+    loan = struct.unpack_from("<i", rest, init_off + OFF_CURRENT_LOAN)[0]
+    max_loan = struct.unpack_from("<i", rest, init_off + OFF_MAXIMUM_LOAN)[0]
+    cash = decrypt_money(struct.unpack_from("<I", rest, init_off + OFF_CASH)[0])
+    meta_cash = struct.unpack_from("<i", t2, 0x12)[0]
+    meta_enc = decrypt_money(struct.unpack_from("<I", t2, 0x16)[0])
+    company_value = struct.unpack_from("<i", rest, init_off + OFF_COMPANY_VALUE)[0]
+    loan_hash = struct.unpack_from("<I", rest, init_off + OFF_LOAN_HASH)[0]
+    expected_loan_hash = compute_loan_hash(initial_cash, loan, max_loan)
     return {
         "park_name": t2[0x26:name_end].decode("ascii", "replace") if name_end > 0 else "?",
-        "initial_cash": struct.unpack_from("<i", rest, init_off)[0],
-        "loan": struct.unpack_from("<i", rest, loan_off)[0],
-        "cash": decrypt_money(struct.unpack_from("<I", rest, gcash_off)[0]),
-        "meta_cash": struct.unpack_from("<i", t2, 0x12)[0],
+        "initial_cash": initial_cash,
+        "loan": loan,
+        "max_loan": max_loan,
+        "cash": cash,
+        "meta_cash": meta_cash,
+        "company_value": company_value,
+        "loan_hash": loan_hash,
+        "expected_loan_hash": expected_loan_hash,
+        "loan_hash_ok": loan_hash == expected_loan_hash,
+        "cash_fields_agree": cash == meta_cash == meta_enc,
     }
 
 # ---------------------------------------------------------------- main operations
@@ -300,10 +338,11 @@ def locate_sv6(target, park=None):
             return by_name[0], target
         print("  invalid choice, try again")
 
+MONEY_FIELDS = ("initial_cash", "loan", "max_loan", "cash", "meta_cash", "company_value")
+
 def print_info(info, prefix=""):
-    for k, v in info.items():
-        if isinstance(v, int):
-            print(f"{prefix}  {k:<12} ${v / 10:,.2f}")
+    for k in MONEY_FIELDS:
+        print(f"{prefix}  {k:<13} ${info[k] / 10:,.2f}")
 
 def verify(data):
     stored = struct.unpack_from("<I", data, len(data) - 4)[0]
@@ -312,8 +351,16 @@ def verify(data):
     info = read_cash(chunks)
     print(f"park: {info['park_name']}")
     print_info(info)
+    if info["loan_hash_ok"]:
+        print(f"  loan hash     0x{info['loan_hash']:08X} OK")
+    else:
+        print(f"  loan hash     0x{info['loan_hash']:08X} MISMATCH "
+              f"(expected 0x{info['expected_loan_hash']:08X})")
+        print("                the game will eventually turn cash negative - re-patch this save")
+    if not info["cash_fields_agree"]:
+        print("  WARNING: cash copies disagree (rest vs t2) - the file was edited inconsistently")
     print(f"  {'checksum OK' if ok else 'CHECKSUM BROKEN (game will not load this file)'}")
-    return ok
+    return ok and info["loan_hash_ok"] and info["cash_fields_agree"]
 
 def main():
     ap = argparse.ArgumentParser(
@@ -353,23 +400,32 @@ def main():
     if rebuild_sv6(chunks, preview) != data:
         print("WARNING: clean round-trip failed — continuing, but this file is unusual")
     info = read_cash(chunks)
-    if info["initial_cash"] != info["cash"]:
-        print("WARNING: gInitialCash != gCash (file edited before?) — trusting gCash")
+    if not info["loan_hash_ok"]:
+        print("NOTE: loan hash is stale; the patch will refresh it (this is the anti-cheat "
+              "signature that otherwise turns cash negative)")
     print(f"patching {sv6.name}: park '{info['park_name']}'")
     print_info(info, prefix="  before:")
 
     init_off, _loan_off, gcash_off = find_cash(chunks)
+    rest = dict((name, dec) for name, _e, _r, dec in chunks)["rest"]
+    park_value = struct.unpack_from("<i", rest, init_off + OFF_PARK_VALUE)[0]
+    new_company = (new_cash + park_value - info["loan"]) & 0xFFFFFFFF
+    new_loan_hash = compute_loan_hash(new_cash, info["loan"], info["max_loan"])
+
     new_chunks = []
     for name, enc, raw, dec in chunks:
         if name == "rest":
             dec = bytearray(dec)
-            struct.pack_into("<i", dec, init_off, new_cash)
+            struct.pack_into("<I", dec, init_off, new_cash)
             struct.pack_into("<I", dec, gcash_off, new_enc)
+            struct.pack_into("<I", dec, init_off + OFF_COMPANY_VALUE, new_company)
+            struct.pack_into("<I", dec, init_off + OFF_LOAN_HASH, new_loan_hash)
             dec = bytes(dec)
         elif name == "t2":
             dec = bytearray(dec)
-            struct.pack_into("<i", dec, 0x12, new_cash)
+            struct.pack_into("<I", dec, 0x12, new_cash)
             struct.pack_into("<I", dec, 0x16, new_enc)
+            struct.pack_into("<I", dec, 0x22, new_company)
             dec = bytes(dec)
         new_chunks.append((name, enc, raw, dec))
 
@@ -377,6 +433,9 @@ def main():
     check, _ = parse_sv6(patched)
     check_info = read_cash(check)
     assert check_info["cash"] == new_cash == check_info["meta_cash"]
+    assert check_info["loan_hash_ok"], "loan hash was not refreshed"
+    assert check_info["cash_fields_agree"], "cash copies disagree after patch"
+    assert (check_info["company_value"] & 0xFFFFFFFF) == new_company
     assert (sum(patched[:-4]) & 0xFFFFFFFF) == struct.unpack_from("<I", patched, len(patched) - 4)[0]
 
     outdir = args.out.resolve() / sv6.stem
@@ -390,7 +449,8 @@ def main():
         if (src_dir / f).exists():
             shutil.copy2(src_dir / f, outdir / f)
 
-    print(f"  after:  cash=${new_cash / 10:,.2f}  (loan untouched: ${info['loan'] / 10:,.2f})")
+    print(f"  after:  cash=${new_cash / 10:,.2f}  company value=${check_info['company_value'] / 10:,.2f}")
+    print(f"          loan ${info['loan'] / 10:,.2f} (unchanged), loan hash refreshed to 0x{new_loan_hash:08X}")
     print(f"\nWrote {outdir} - copy ALL files in it to the iPad (replace originals), then load the park.")
 
 if __name__ == "__main__":
