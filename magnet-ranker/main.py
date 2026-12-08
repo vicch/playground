@@ -49,6 +49,7 @@ import argparse
 import concurrent.futures
 import re
 import sys
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -179,6 +180,55 @@ TIERS = [
 # PT-rebrand conduit sites (the 影视之家 / hdbthd.com families) whose large
 # BluRay x265 10-bit releases are remuxes of un-leaked PT internal encodes.
 PT_CONDUIT_RE = _re("SSDSSE", "QuickIO", "SONYHD", "DreamHD", "ParkHD", "HDBTHD")
+
+
+def _extract_tags(pattern: re.Pattern[str]) -> list[str]:
+    """Tag names from a compiled _re/_slot_re pattern (their exact source shapes)."""
+    src = pattern.pattern
+    if src.startswith(r"\b(?:"):
+        body = src[len(r"\b(?:") : -len(r")\b")]
+    else:
+        body = src[: src.rindex("(?=")]
+        body = body[body.rindex("(?:") + 3 :]
+        if body.endswith(")"):
+            body = body[:-1]
+    return body.split("|")
+
+
+# All known group tags, derived from TIERS so the list can never drift from the
+# tier definitions; consumed by repair_truncated_tag below.
+ALL_GROUP_TAGS = sorted(
+    {
+        tag
+        for _, _, tier_pattern in TIERS
+        for sub in (tier_pattern.anywhere, tier_pattern.slotted)
+        if sub is not None
+        for tag in _extract_tags(sub)
+    }
+)
+
+
+def repair_truncated_tag(title: str) -> str:
+    """TPB truncates torrent names upstream (~80 chars), often cutting the
+    release-group tag mid-token ('...EAC3 Atmos 5.1 Ghos'); APIBay and Knaben's
+    TPB origin carry the same cut name, so no cross-source repair is possible.
+    If the final token of a title is a unique case-insensitive prefix of exactly
+    one known group tag (and not itself a complete tag), complete it locally so
+    tier matching can fire."""
+    match = re.search(r"([A-Za-z][A-Za-z0-9]{2,11})$", title)
+    if not match:
+        return title
+    raw = match.group(1)
+    partial = raw.casefold()
+    candidates = [t for t in ALL_GROUP_TAGS if t.casefold().startswith(partial) and len(t) > len(partial)]
+    if len(candidates) == 1:
+        completion = candidates[0][len(partial):]
+        if raw.islower():
+            completion = completion.lower()
+        elif raw.isupper():
+            completion = completion.upper()
+        return title + completion
+    return title
 
 # Global hard-reject patterns: AI-interpolated HFR/60fps, camrips/hardcoded subs,
 # bot-encoded or micro-sized public brands per TRaSH-LQ and community consensus,
@@ -410,45 +460,53 @@ def extract_btih(magnet_or_link: str, description: str = "") -> str:
 def fetch_bt4g(query: str) -> list[dict]:
     """
     Query BT4G via its native RSS feed (`.../search?q={q}&page=rss`, redirects
-    to bt4gprx.com). API contract (probed live): each RSS <link> is a complete
-    magnet URI (btih + dn + tracker list), kept intact so trackers survive;
-    <description> is "{title}<br>{Size}<br>{Category}<br>{infohash}". No live
-    seeder counts are exposed (reported as -1), and <pubDate> is the crawler's
-    last DHT re-verification time — NOT the original upload date — so it is
-    carried as `seen` liveness context while `posted` stays unknown. BT4G
-    excels at Chinese titles and domestic PT group tags (CMCT, FRDS, HHWEB,
-    CTRLHD).
+    to bt4gprx.com). API contract (probed live): the RSS endpoint ignores
+    pagination/sort params and caps at the first ~15 results of its default
+    full-text ranking, which junk (AI model files, porn parodies) can crowd
+    out — so issue the raw keyword plus quality-refined variants (10bit/x265/
+    1080p, probed live to surface different result sets) and merge by infohash.
+    Each RSS <link> is a complete magnet URI (btih + dn + tracker list), kept
+    intact so trackers survive; <description> is "{title}<br>{Size}<br>{Category}
+    <br>{infohash}". No live seeder counts are exposed (reported as -1), and
+    <pubDate> is the crawler's last DHT re-verification time — NOT the original
+    upload date — so it is carried as `seen` liveness context while `posted`
+    stays unknown. BT4G excels at Chinese titles and domestic PT group tags
+    (CMCT, FRDS, HHWEB, CTRLHD).
     """
-    items = []
-    url = f"https://bt4g.org/search?q={urllib.parse.quote(query)}&page=rss"
-    try:
-        resp = requests.get(url, headers=HEADERS, timeout=REQUEST_TIMEOUT)
-        resp.raise_for_status()
-        root = ET.fromstring(resp.content)
-        for entry in root.findall(".//item"):
-            title = entry.findtext("title", "").strip()
-            link = (entry.findtext("link") or "").strip()
-            desc = entry.findtext("description") or ""
-            info_hash = extract_btih(link, desc)
-            if not info_hash:
-                continue
-            magnet = link if link.startswith("magnet:") else (
-                f"magnet:?xt=urn:btih:{info_hash}&dn={urllib.parse.quote(title)}"
-            )
-            items.append(
-                {
-                    "hash": info_hash,
-                    "title": title,
-                    "size": parse_size_to_bytes(desc),
-                    "seeders": -1,
-                    "posted": None,
-                    "seen": parse_rfc822_date(entry.findtext("pubDate")),
-                    "source": "BT4G",
-                    "magnet": magnet,
-                }
-            )
-    except Exception as exc:
-        print(f"[WARN] BT4G query skipped: {exc}")
+    items: list[dict] = []
+    seen: set[str] = set()
+    for variant in (query, f"{query} 10bit", f"{query} x265", f"{query} 1080p"):
+        url = f"https://bt4g.org/search?q={urllib.parse.quote(variant)}&page=rss"
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=REQUEST_TIMEOUT)
+            resp.raise_for_status()
+            root = ET.fromstring(resp.content)
+            for entry in root.findall(".//item"):
+                title = entry.findtext("title", "").strip()
+                link = (entry.findtext("link") or "").strip()
+                desc = entry.findtext("description") or ""
+                info_hash = extract_btih(link, desc)
+                if not info_hash or info_hash in seen:
+                    continue
+                seen.add(info_hash)
+                magnet = link if link.startswith("magnet:") else (
+                    f"magnet:?xt=urn:btih:{info_hash}&dn={urllib.parse.quote(title)}"
+                )
+                items.append(
+                    {
+                        "hash": info_hash,
+                        "title": title,
+                        "size": parse_size_to_bytes(desc),
+                        "seeders": -1,
+                        "posted": None,
+                        "seen": parse_rfc822_date(entry.findtext("pubDate")),
+                        "source": "BT4G",
+                        "magnet": magnet,
+                    }
+                )
+        except Exception as exc:
+            print(f"[WARN] BT4G query skipped ({variant!r}): {exc}")
+        time.sleep(0.5)
     return items
 
 
@@ -547,7 +605,7 @@ def main() -> None:
             pass
 
     parser = argparse.ArgumentParser(
-        description="Search public indexers for high-quality 1080p x265 encodes (2160p/720p surface only as labeled fallbacks), pick a result by number, and copy its magnet for PikPak."
+        description="Search public indexers for high-quality 1080p x265 encodes, pick a result by number, and copy its magnet for PikPak."
     )
     parser.add_argument("query", nargs="*", help="Movie or TV show title (Chinese or English)")
     parser.add_argument("--tv", action="store_true", help="Disable the minimum size gate for episodes/season packs")
@@ -579,9 +637,16 @@ def main() -> None:
         for future in concurrent.futures.as_completed(futures):
             raw_results.extend(future.result())
 
+    # Repair TPB-side truncation ('...5.1 Ghos' -> '...5.1 Ghost') before
+    # scoring and dedup, so slot-anchored tier matching can see the full tag.
+    for item in raw_results:
+        item["title"] = repair_truncated_tag(item["title"])
+
     # Deduplicate by InfoHash and merge metadata: max byte size, max seeder
     # count, earliest posted date (closest to the true upload moment across
-    # sources), latest crawler sighting for the liveness fallback.
+    # sources), latest crawler sighting for the liveness fallback. Prefer the
+    # longest title (BT4G full names beat TPB-truncated mirrors) and the first
+    # tracker-bearing magnet (BT4G embeds a tr= list; Knaben/APIBay do not).
     merged: dict[str, dict] = {}
     for item in raw_results:
         info_hash = item["hash"]
@@ -590,6 +655,10 @@ def main() -> None:
         else:
             if item["size"] > merged[info_hash]["size"]:
                 merged[info_hash]["size"] = item["size"]
+            if len(item["title"]) > len(merged[info_hash]["title"]):
+                merged[info_hash]["title"] = item["title"]
+            if "tr=" in item["magnet"] and "tr=" not in merged[info_hash]["magnet"]:
+                merged[info_hash]["magnet"] = item["magnet"]
             if item["seeders"] > merged[info_hash]["seeders"]:
                 merged[info_hash]["seeders"] = item["seeders"]
                 merged[info_hash]["source"] = f"{merged[info_hash]['source']}+{item['source']}"
@@ -602,45 +671,37 @@ def main() -> None:
             ):
                 merged[info_hash]["seen"] = item["seen"]
 
-    # 1080p-first ranking: preferred holds the 1080p target profile (plus
-    # unmarked titles); explicit non-1080p releases drop into a fallback
-    # bucket ranked strictly below every preferred pick. Fallback viability
-    # is judged on the pre-penalty score so decent 2160p/720p encodes remain
-    # visible as last resorts for niche titles with no viable 1080p release.
-    preferred: list[dict] = []
-    fallback: list[dict] = []
+    ranked: list[dict] = []
+    fallbacks: list[dict] = []
     for item in merged.values():
         if not is_relevant(item["title"], keyword):
             continue
         effective_seeders = max(item["seeders"], 0)
         score, tag, res = score_release(item["title"], item["size"], effective_seeders)
-        if res in RESOLUTION_PENALTY:
-            if score - RESOLUTION_PENALTY[res] > 0:
-                item["score"] = score
-                item["tag"] = f"{tag} [{res} fallback]"
-                fallback.append(item)
-        elif score > 0:
+        if score > 0:
             item["score"] = score
             item["tag"] = tag
-            preferred.append(item)
+            ranked.append(item)
+        elif res in ("2160p", "720p", "sd"):
+            # Penalized non-1080p release: hold it as a labeled fallback ranked
+            # by pre-penalty quality (docstring policy), surfaced only when no
+            # viable 1080p candidate exists at all.
+            item["score"] = score
+            item["tag"] = f"{tag} [{res} fallback]"
+            item["fallback_rank"] = score - RESOLUTION_PENALTY.get(res, 0.0)
+            fallbacks.append(item)
 
-    preferred.sort(key=lambda x: x["score"], reverse=True)
-    fallback.sort(key=lambda x: x["score"], reverse=True)
-    top_hits = preferred[:TOP_N]
-    if len(top_hits) < TOP_N:
-        top_hits += fallback[: TOP_N - len(top_hits)]
-    n_preferred = min(len(preferred), TOP_N)
+    ranked.sort(key=lambda x: x["score"], reverse=True)
+    top_hits = ranked[:TOP_N]
+    if not top_hits and fallbacks:
+        fallbacks.sort(key=lambda x: x["fallback_rank"], reverse=True)
+        top_hits = fallbacks[:TOP_N]
 
     if not top_hits:
         print("No matching releases found above threshold. Try lowering MIN_SIZE_GB or using an alternate title.")
         return
 
     for idx, release in enumerate(top_hits, 1):
-        if idx == n_preferred + 1:
-            print(
-                "---- Non-1080p fallbacks: consider only when no viable "
-                "1080p release exists above ----\n"
-            )
         size_gb = release["size"] / (1024**3)
         size_str = f"{size_gb:.2f} GB" if size_gb > 0 else "Unknown Size"
         seed_str = str(release["seeders"]) if release["seeders"] >= 0 else "N/A"
