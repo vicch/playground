@@ -3,16 +3,20 @@ Media Release Aggregator & Quality Scorer (CLI -> PikPak Offline Workflow)
 ==========================================================================
 
 Replaces manual searching across multiple public torrent indexers when hunting
-for high-efficiency 1080p x265 10-bit movies and TV series. The top-ranked
-magnet URI is copied to the clipboard for direct paste into PikPak cloud
-offline caching (bypassing dead public swarms and ISP throttling), targeting
-trustworthy Chinese-subtitled encodes without low-bitrate re-encodes,
-hardcoded watermark traps, or fake release group tags.
+for high-efficiency 1080p x265 10-bit movies and TV series. The user picks a
+ranked result by number and its magnet URI is copied to the clipboard for
+direct paste into PikPak cloud offline caching (bypassing dead public swarms
+and ISP throttling), targeting trustworthy Chinese-subtitled encodes without
+low-bitrate re-encodes, hardcoded watermark traps, or fake release group tags.
 
 Pipeline: three concurrent fetchers (BT4G RSS, Knaben JSON POST, APIBay JSON
 GET; see their docstrings for the probed API contracts) -> infohash
-dedup/merge -> query relevance gate -> rule-based scoring/filtering (see
-score_release) -> ranked CLI output -> clipboard handoff via pyperclip.
+    dedup/merge (earliest posted/upload date wins) -> query relevance gate ->
+    rule-based scoring/filtering with a strict 1080p-first resolution policy
+    (non-1080p releases take heavy penalties and surface only as labeled
+    fallbacks; see score_release and RESOLUTION_PENALTY) -> ranked CLI output
+    with posted-date freshness column -> interactive numeric selection ->
+    clipboard handoff via pyperclip.
 
 Extension points for future iterations:
 - Dual-Script Chinese Query Expansion: query both Simplified and Traditional
@@ -21,6 +25,21 @@ Extension points for future iterations:
 - Anime Support: a concurrent `fetch_nyaa()` worker querying
   `https://nyaa.si/?page=rss&q={query}` with a Tier 0/1 rule for
   `VCB-Studio`, `LittleBakas!`, and `mawen1250`.
+
+Tiering reference sources (re-check when revising TIERS/BLACKLIST):
+- TRaSH-Guides HD-BD tiers & LQ lists; QxR roster (Radarr issue #3550);
+  r/trackers / r/Piracy / r/sonarr consensus; live probes of the indexers this
+  tool queries (see tier comments).
+- MoviePilot official wiki (github.com/jxxghp/MoviePilot-Wiki, advanced.md):
+  the community priority-rule token system (SPECSUB/CNSUB/releaseGroup/HQ,
+  movie/series size caps, !BLU remux exclusion).
+- Community "官组优先" config (hi.keba.host/archives/MOVIEPILOT-Rules, 2025-12):
+  site->official-group mapping (HDSky->HDS/HDSWEB, HDDolby->QHstudIo/DBTV,
+  OurBits->OurTV, UBits->UBWEB, M-Team->FRDS/MWeb); its 优先候补组
+  "QHstudIo|OurTV|UBWEB|HDSWEB|CMCTV" directly endorses the T2-CN-WebDL tier;
+  its group-recognition roster confirms ALT/Silence/ghost/MONOLITH as real
+  tags; its DVP8 rule (penalize Dolby Vision without HDR10 fallback, purple
+  playback on non-DV displays) is adopted in score_release as a penalty.
 
 Dependencies:
     pip install requests pyperclip
@@ -32,91 +51,146 @@ import re
 import sys
 import urllib.parse
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import requests
 
 # ================= CONFIGURATION =================
-MIN_SIZE_GB = 2.5   # Minimum file size threshold for 1080p movies (--tv sets it to 0)
+MIN_SIZE_GB = 2.5           # Minimum file size threshold for 1080p movies (--tv sets it to 0)
+MIN_SIZE_GB_FALLBACK = 0.5  # Relaxed movie-size floor for explicit 720p/SD fallback releases
 TOP_N = 10          # Number of top-ranked results to display in terminal
 REQUEST_TIMEOUT = 12
 
-# Four-tier release group hierarchy; first match wins, ordered highest to lowest.
-# Base weights encode domain trust, verified against community consensus
-# (TRaSH-Guides HD-BD tiers & LQ lists, the QxR roster in Radarr issue #3550,
-# r/trackers / r/Piracy / r/sonarr threads) and live swarm probes of the
-# indexers this tool queries; refined by the codec/subtitle bonuses in
-# score_release.
+# Resolution policy: this workflow targets 1080p x265 almost exclusively;
+# 2160p (4K/UHD) and 720p are considered only when a niche title has no
+# viable 1080p release at all. Penalties are heavier than any single tier
+# bonus below T1 so a non-1080p release never outscores comparable 1080p
+# candidates on group/source credentials alone; main() judges penalized
+# releases on their pre-penalty quality so decent fallback encodes stay
+# visible for the no-1080p case instead of being silently erased.
+RESOLUTION_PENALTY = {"2160p": -300.0, "720p": -320.0, "sd": -450.0}
+
+def _re(*names: str) -> re.Pattern[str]:
+    """Word-boundary match for tags that never collide with title words
+    (Tigole, NTb, HHWEB, ...). Full recall in any position/format."""
+    return re.compile(rf"\b(?:{'|'.join(names)})\b", re.I)
+
+
+def _slot_re(*names: str) -> re.Pattern[str]:
+    """Release-slot match for tags that collide with English title words
+    (Silence, ghost, BONE, MONOLITH, ...): only counts in the group-tag
+    position — preceded by '-', whitespace, '[' or '(' and followed by
+    end-of-title, '.', ']', ')' or '-'. Movie titles like "Ghost 1990" or
+    "Bone Tomahawk" never satisfy this; a trailing "-GHOST" or "5.1 BONE" does."""
+    return re.compile(
+        rf"(?:(?<=-)|(?<=\s)|(?<=\[)|(?<=\())(?:{'|'.join(names)})(?=$|\.|\]|\)|-)",
+        re.I,
+    )
+
+
+class _TierPattern:
+    """Composite tier matcher: unique tags anywhere, colliding tags in-slot."""
+
+    def __init__(self, anywhere: re.Pattern[str], slotted: re.Pattern[str] | None = None):
+        self.anywhere = anywhere
+        self.slotted = slotted
+
+    def search(self, title: str) -> bool:
+        return bool(
+            self.anywhere.search(title)
+            or (self.slotted is not None and self.slotted.search(title))
+        )
+
+
+# Release group hierarchy; first match wins, ordered highest to lowest.
 TIERS = [
-    # Reference-grade Chinese PT (private tracker) internal encoders: hand-tuned
-    # x265/x264 encodes with film grain retention and synced Simplified/
-    # Traditional softsubs. HDS/HDD are the classic x264-era elites. "HDSky"
-    # itself is a tracker name, not a group (titles only carry site suffixes
-    # like bb@HDSky), and is deliberately not tiered.
+    # T1: Reference-grade Chinese PT internal encoders (hand-tuned x265/x264
+    # with film grain retention and synced Simplified/Traditional softsubs).
+    # HDS = the live HDSky site's encode tag; HDD (defunct HDChina, x264-era)
+    # is deliberately not listed: an x265 file tagged HDD on public swarms is
+    # almost certainly a stolen tag, same logic as the removed x264-era groups.
     (
         "T1-CN-Premier",
         500,
-        re.compile(r"\b(CMCT|FRDS|MNHD-FRDS|WiKi|PTer|CHD|HDS|HDD)\b", re.I),
+        _TierPattern(_re("MNHD-FRDS", "CMCT", "FRDS", "WiKi", "PTer", "CHD", "HDS")),
     ),
-    # Trusted quality encoders: the QxR alliance bench (Tigole, HONE, t3nzin,
-    # afm72, Sampa, RZeroX, ImE, MONOLITH, SMURF, sshr, ECELL, URB, KNORLAX,
-    # DebajoDeLaCama, SEV, TAoE), beloved QxR-adjacent TV encoders (Vyndros,
-    # d3g), and reference Western/classic encoders (HiDt, NTb, EbP, BHDStudio,
-    # Hallowed, MySiLU, HDWinG, D-Z0N3, CRiSC, E.N.D). Consistently high encode
-    # quality, but usually no Chinese subtitles (requires Bazarr/manual subs).
-    # Deliberately omitted: Silence/ghost (false-match ordinary movie titles),
-    # MiNX/DON (collide with the show "Minx" / the word "Don"), Fractal (no
-    # presence on the indexers this tool queries).
+    # T2-WEB: Lossless Chinese/global WEB-DL capture arms (untouched video
+    # stream + official/muxed Chinese subs). For web-only titles these are the
+    # quality ceiling; the BluRay > WEB-DL source bonus in score_release keeps
+    # BluRay-sourced T1/T2 encodes ahead whenever a BluRay release exists.
+    # UBWEB joins the MoviePilot community's own 优先候补组
+    # "QHstudIo|OurTV|UBWEB|HDSWEB|CMCTV" (see header references); NTb is the
+    # Western TV WEB-DL benchmark.
+    (
+        "T2-CN-WebDL",
+        320,
+        _TierPattern(_re("PTerWEB", "CMCTV", "CHDWEB", "HDSWeb", "HHWEB", "ADWeb", "QHstudIo", "OurTV", "UBWEB", "NTb")),
+    ),
+    # T2-Encode: Trusted Western x265 encoders — the QxR roster (Silence/ghost/
+    # ALT/Hallowed/Smurf/MONOLITH slot-anchored because their names collide with
+    # movie titles), QxR-adjacent TV encoders (d3g, Vyndros, UTR), and HiDt
+    # (still active: current high-bitrate x265 10-bit releases verified on live
+    # swarms). x264-era scene legends (DON, EbP, D-Z0N3, CRiSC, E.N.D, MySiLU,
+    # HDWinG) are deliberately omitted: an x265 file carrying their tags on
+    # public swarms is almost certainly a fake/stolen tag. Requires external
+    # Chinese subs.
     (
         "T2-Trusted-Encode",
         300,
-        re.compile(
-            r"\b(QxR|Tigole|HONE|t3nzin|afm72|Sampa|RZeroX|ImE|MONOLITH|Vyndros|TAoE|SEV"
-            r"|SMURF|sshr|ECELL|URB|KNORLAX|DebajoDeLaCama|d3g|HiDt|NTb|EbP"
-            r"|BHDStudio|Hallowed|MySiLU|HDWinG|D-Z0N3|CRiSC|E\.N\.D)\b",
-            re.I,
+        _TierPattern(
+            _re(
+                "QxR", "Tigole", "t3nzin", "afm72", "Sampa", "RZeroX", "ImE",
+                "sshr", "ECELL", "URB", "KNORLAX", "DebajoDeLaCama", "HONE",
+                "BHDStudio", "HiDt", "Vyndros", "TAoE", "SEV", "UTR", "d3g",
+            ),
+            _slot_re("Silence", "ghost", "MONOLITH", "ALT", "Hallowed", "Smurf"),
         ),
     ),
-    # Solid efficiency tier. HHWEB/ADWeb/QHstudIo/OurTV/CHDWEB/HDCTV/CMCTV/
-    # PTerWEB are lossless Chinese WEB-DL capture arms (video untouched, muxed
-    # Chinese subs/audio; quality equals the source stream). GalaxyRG265 /
-    # NeoNoir (its successor) / BONE / NAHOM are public efficiency encoders that
-    # consensus ranks below the QxR bench (good quality-per-GB). SARTRE/HeVK are
-    # probe-verified niche encoders (Criterion-catalog x265 10-bit) without any
-    # community quality ranking either way.
+    # T3: Acceptable public efficiency encoders and TV captures (above micro-size
+    # junk, below QxR/FRDS reference tier).
     (
-        "T3-Web-Efficiency",
+        "T3-Efficiency",
         200,
-        re.compile(
-            r"\b(HHWEB|ADWeb|QHstudIo|OurTV|CHDWEB|HDCTV|CMCTV|PTerWEB"
-            r"|SARTRE|HeVK|GalaxyRG265|NeoNoir|BONE|NAHOM)\b",
-            re.I,
-        ),
+        _TierPattern(_re("NAHOM", "NeoNoir", "SARTRE", "HeVK", "HDCTV")),
     ),
-    # Public Chinese ad-site ("影视之家" / hdbthd.com families) repack/re-encode
-    # tags: SSDSSE, QuickIO, SONYHD, DreamHD, ParkHD. Their watermarked
-    # 【...发布 www.SITE.com】 title variants are hard-rejected by BLACKLIST_RE;
-    # bare-tag releases survive but rank low and are size-gated (< 4.5 GB
-    # penalized in score_release). All-caps `CTRLHD` in Chinese swarms is a
-    # domestic repack tag, NOT the HDBits internal group `CtrlHD` (mixed-case
-    # domestic re-encodes exist on public swarms, so tiering "CtrlHD" high by
-    # spelling alone is unsafe).
+    # T4: Public Chinese ad-site repack tags (SSDSSE/QuickIO/SONYHD/DreamHD/
+    # ParkHD/HDBTHD of the 影视之家 / hdbthd.com families) plus unvetted public
+    # efficiency encoders (GalaxyRG265, BONE — slot-anchored) and the domestic
+    # CTRLHD repack tag. The 影视之家 family republishes un-leaked PT internals
+    # (FRDS/CMCT/WiKi remuxes, original MediaInfo titles retained) and is often
+    # the only public route to T1-grade encodes — so instead of blacklisting,
+    # score_release's PT-rebrand fingerprint credits their large PT-signature
+    # releases as "T4-PT-Rebrand" (≈ T2) while sub-4.5 GB quick re-encodes stay
+    # penalized. GalaxyRG265/BONE/CTRLHD self-encode (not conduits) and get no
+    # such credit. TRaSH-LQ names the fixed-size x264 brand GalaxyRG (blacklisted
+    # below), not GalaxyRG265; for obscure titles a suppressed-but-visible
+    # fallback beats "no results".
     (
         "T4-Public-Repack",
         100,
-        re.compile(r"\b(SSDSSE|QuickIO|SONYHD|DreamHD|ParkHD|CTRLHD)\b", re.I),
+        _TierPattern(
+            _re("SSDSSE", "QuickIO", "SONYHD", "DreamHD", "ParkHD", "HDBTHD", "CTRLHD", "GalaxyRG265"),
+            _slot_re("BONE"),
+        ),
     ),
 ]
 
-# Global hard-reject patterns, per TRaSH-Guides LQ lists and quality-focused community
-# consensus: AI-interpolated 60fps, camrips (CAM/TS/TC/TELESYNC/...), micro-sized or
-# junk-quality public encoders (PSA/YTS/YIFY/MeGusta/Pahe, and the bot-encode brands
-# EVO/RARBG/Ganool/nhanc3/worldmkv/FGT/x0r/aXXo), and the Chinese ad-site families
-# (阳光电影/电影天堂/高清影视之家/HDBTHD) whose bare encode tags are tiered as T4 below.
-# CJK site names are anchored on the left only: a trailing \b never fires when followed by CJK word chars.
+# PT-rebrand conduit sites (the 影视之家 / hdbthd.com families) whose large
+# BluRay x265 10-bit releases are remuxes of un-leaked PT internal encodes.
+PT_CONDUIT_RE = _re("SSDSSE", "QuickIO", "SONYHD", "DreamHD", "ParkHD", "HDBTHD")
+
+# Global hard-reject patterns: AI-interpolated HFR/60fps, camrips/hardcoded subs,
+# bot-encoded or micro-sized public brands per TRaSH-LQ and community consensus,
+# and the classic hardsub junk sites (阳光电影/电影天堂). The 影视之家 family
+# (SSDSSE/HDBTHD domains) is deliberately NOT here: it republishes PT internal
+# encodes as remuxes and is classified via the T4 tier plus the PT-rebrand
+# fingerprint in score_release. `GalaxyRG` here is the fixed-size x264 brand;
+# GalaxyRG265 is tiered T4 above instead.
 BLACKLIST_RE = re.compile(
-    r"\b(60fps|PSA|YTS|YIFY|MeGusta|Pahe|HC|CAM|TS|TC|TELESYNC|TELECINE|SCREENER|HDTS"
-    r"|EVO|RARBG|Ganool|nhanc3|worldmkv|FGT|x0r|aXXo)\b"
-    r"|阳光电影|电影天堂|高清影视之家|HDBTHD",
+    r"\b(60fps|HFR|PSA|YTS|YIFY|MeGusta|Pahe|HC|CAM|TS|TC|TELESYNC|TELECINE|SCREENER|HDTS"
+    r"|EVO|RARBG|Ganool|nhanc3|worldmkv|FGT|x0r|aXXo|GalaxyRG)\b"
+    r"|[56]0帧率|阳光电影|电影天堂",
     re.I,
 )
 
@@ -137,18 +211,102 @@ def parse_size_to_bytes(size_str: str) -> int:
     return int(val * multipliers.get(unit, 1))
 
 
-def score_release(title: str, size_bytes: int, seeders: int) -> tuple[float, str]:
+def parse_epoch(value: object) -> datetime | None:
+    """Unix epoch seconds (int/str, e.g. APIBay `added`) -> aware UTC datetime."""
+    try:
+        epoch = int(float(value))
+    except (TypeError, ValueError):
+        return None
+    if epoch <= 0:
+        return None
+    return datetime.fromtimestamp(epoch, tz=timezone.utc)
+
+
+def parse_iso_date(value: object) -> datetime | None:
+    """ISO-8601 string (Knaben `date`/`lastSeen`) -> aware UTC datetime."""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def parse_rfc822_date(value: object) -> datetime | None:
+    """RFC-822 pubDate (BT4G RSS; '-0000' offsets arrive naive) -> aware UTC datetime."""
+    try:
+        dt = parsedate_to_datetime(str(value))
+    except (TypeError, ValueError):
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def age_str(dt: datetime | None) -> str:
+    """Compact relative age ('today', '5d', '3w', '14mo', '11.7y'); 'n/a' when unknown."""
+    if dt is None:
+        return "n/a"
+    days = max((datetime.now(timezone.utc) - dt).days, 0)
+    if days < 1:
+        return "today"
+    if days < 30:
+        return f"{days}d"
+    if days < 60:
+        return f"{days // 7}w"
+    if days < 365:
+        return f"{days // 30}mo"
+    return f"{days / 365:.1f}y"
+
+
+# Resolution token matchers, consumed by detect_resolution in priority order.
+RES_2160P_RE = re.compile(r"\b(2160[pi]?|4k|uhd)\b", re.I)
+RES_1080P_RE = re.compile(r"\b(1080[pi]?|fhd)\b", re.I)
+RES_720P_RE = re.compile(r"\b720[pi]\b", re.I)
+RES_SD_RE = re.compile(r"\b(576[pi]|480[pi]|360p|240p|dvdrip)\b", re.I)
+
+
+def detect_resolution(title: str) -> str:
+    """Classify a release into a resolution bucket from explicit title tokens:
+    '2160p' (2160p/4K/UHD), '1080p' (incl. FHD/1080i), '720p', 'sd' (576p and
+    below, incl. DVDRip), or 'unknown' when no marker is present. Higher
+    buckets are tested first, so a dual-tagged title resolves to its higher
+    resolution."""
+    if RES_2160P_RE.search(title):
+        return "2160p"
+    if RES_1080P_RE.search(title):
+        return "1080p"
+    if RES_720P_RE.search(title):
+        return "720p"
+    if RES_SD_RE.search(title):
+        return "sd"
+    return "unknown"
+
+
+def score_release(title: str, size_bytes: int, seeders: int) -> tuple[float, str, str]:
     """
-    Evaluate a single torrent release against quality rules and return (score, classification_tag).
-    Returns a negative score (-9999) if the release violates hard blacklist or minimum size constraints.
+    Evaluate a single torrent release against quality rules and return
+    (score, classification_tag, resolution_bucket).
+    Returns a -9999 score if the release violates hard blacklist or minimum
+    size constraints.
+
+    Resolution policy: 1080p is the target profile and earns the only
+    resolution bonus; explicitly non-1080p releases take RESOLUTION_PENALTY
+    (heavier than any single tier bonus below T1) so they rank far below
+    viable 1080p candidates. Titles without any resolution marker stay
+    neutral ('unknown': no bonus, no penalty).
     """
     size_gb = size_bytes / (1024**3)
+    res = detect_resolution(title)
 
-    # 1. Hard-reject filter
+    # 1. Hard-reject filter. The size floor is resolution-aware: 720p/SD
+    # fallback releases are legitimately smaller than the 1080p micro-encode
+    # junk this gate exists to block, so they use MIN_SIZE_GB_FALLBACK.
     if BLACKLIST_RE.search(title):
-        return -9999.0, "Rejected: Blacklisted Tag"
-    if MIN_SIZE_GB > 0 and 0 < size_gb < MIN_SIZE_GB:
-        return -9999.0, f"Rejected: Undersized ({size_gb:.2f} GB)"
+        return -9999.0, "Rejected: Blacklisted Tag", res
+    if MIN_SIZE_GB > 0:
+        size_floor = MIN_SIZE_GB_FALLBACK if res in ("720p", "sd") else MIN_SIZE_GB
+        if 0 < size_gb < size_floor:
+            return -9999.0, f"Rejected: Undersized ({size_gb:.2f} GB)", res
 
     score = 0.0
     matched_tier = "Unranked-Group"
@@ -160,23 +318,60 @@ def score_release(title: str, size_bytes: int, seeders: int) -> tuple[float, str
             matched_tier = tier_name
             break
 
-    # 3. Technical specification & subtitle bonuses
-    if re.search(r"1080p", title, re.I):
+    # 2b. PT-rebrand fingerprint: the 影视之家 conduit sites republish un-leaked
+    # PT internal encodes (FRDS/CMCT/WiKi — verified via retained original
+    # MediaInfo titles). A large (>= 8 GB) BluRay-sourced x265 10-bit remux
+    # carrying a conduit tag matches the PT encode signature, so credit the
+    # likely underlying quality (+200, ≈ T2) with a distinct marker instead of
+    # trusting the repack name. Self-encoding tags (GalaxyRG265/BONE/CTRLHD)
+    # are excluded via PT_CONDUIT_RE; small quick re-encodes fall through to
+    # the size gate below.
+    if (
+        matched_tier == "T4-Public-Repack"
+        and PT_CONDUIT_RE.search(title)
+        and size_gb >= 8
+        and re.search(r"Blu-?ray", title, re.I)
+        and re.search(r"(x265|h\.?265|HEVC)", title, re.I)
+        and re.search(r"10-?bit", title, re.I)
+    ):
+        score += 200
+        matched_tier = "T4-PT-Rebrand"
+
+    # 3. Technical specification & subtitle bonuses. Resolution comes from
+    # the detected bucket: 1080p +40, explicit non-1080p heavily penalized
+    # (RESOLUTION_PENALTY), unknown neutral.
+    if res == "1080p":
         score += 40
+    else:
+        score += RESOLUTION_PENALTY.get(res, 0.0)
     if re.search(r"(x265|h\.?265|HEVC)", title, re.I):
         score += 30
     if re.search(r"10-?bit", title, re.I):
         score += 20
+    # Source bonus: BluRay-sourced encodes (T1/T2, +150) stay above the 320-point
+    # T2-CN-WebDL captures (+80) whenever a BluRay release exists, while for
+    # web-only titles the untouched WEB-DL captures top every re-encode.
+    if re.search(r"(Blu-?ray|REMUX|BDRemux)", title, re.I):
+        score += 150
+    elif re.search(r"WEB-?DL", title, re.I):
+        score += 80
     if re.search(r"(简|繁|中字|中英|CHS|CHT)", title, re.I):
         score += 25
-
-    # 4. Size-gate penalty for Tier 4 groups (filter out low-bitrate <4.5 GB domestic re-encodes)
-    if matched_tier == "T4-Public-Repack" and 0 < size_gb < 4.5:
+    # DV-without-HDR guard (MoviePilot community "DVP8" convention): Dolby
+    # Vision Profile 5 streams without an HDR10 fallback layer play
+    # purple/green on non-DV displays; rank them below HDR-compatible variants.
+    if re.search(r"\bDV\b|DoVi|Dolby.Vision", title, re.I) and not re.search(r"HDR", title, re.I):
         score -= 60
+
+    # 4. Size gate for Tier 4 repack/efficiency tags: below 4.5 GB they are
+    # low-bitrate re-encodes; the -250 penalty sinks them below comparable
+    # unranked releases so they surface only as last-resort fallbacks.
+    if matched_tier == "T4-Public-Repack" and 0 < size_gb < 4.5:
+        score -= 250
 
     # 5. Swarm health tie-breaker (capped at +10 points; PikPak relies mostly on cloud cache)
     score += min(seeders, 50) * 0.2
-    return round(score, 1), matched_tier
+    return round(score, 1), matched_tier, res
 
 
 def is_relevant(title: str, keyword: str) -> bool:
@@ -218,8 +413,11 @@ def fetch_bt4g(query: str) -> list[dict]:
     to bt4gprx.com). API contract (probed live): each RSS <link> is a complete
     magnet URI (btih + dn + tracker list), kept intact so trackers survive;
     <description> is "{title}<br>{Size}<br>{Category}<br>{infohash}". No live
-    seeder counts are exposed (reported as -1), but BT4G excels at Chinese
-    titles and domestic PT group tags (CMCT, FRDS, HHWEB, CTRLHD).
+    seeder counts are exposed (reported as -1), and <pubDate> is the crawler's
+    last DHT re-verification time — NOT the original upload date — so it is
+    carried as `seen` liveness context while `posted` stays unknown. BT4G
+    excels at Chinese titles and domestic PT group tags (CMCT, FRDS, HHWEB,
+    CTRLHD).
     """
     items = []
     url = f"https://bt4g.org/search?q={urllib.parse.quote(query)}&page=rss"
@@ -243,6 +441,8 @@ def fetch_bt4g(query: str) -> list[dict]:
                     "title": title,
                     "size": parse_size_to_bytes(desc),
                     "seeders": -1,
+                    "posted": None,
+                    "seen": parse_rfc822_date(entry.findtext("pubDate")),
                     "source": "BT4G",
                     "magnet": magnet,
                 }
@@ -259,8 +459,9 @@ def fetch_knaben(query: str) -> list[dict]:
     (api.knaben.eu redirects here); only the `search_field`/`query`/`order_by`/
     `order_direction`/`size` spellings are honored (`orderby`/`limit`/`page`
     are silently ignored). Response {"hits": [...]} carries `hash` (UPPERCASE),
-    `magnetUrl`, `bytes`, `seeders`, `liveSeeders`, `tracker`, `cachedOrigin`;
-    there is no `origin` field.
+    `magnetUrl`, `bytes`, `seeders`, `liveSeeders`, `tracker`, `cachedOrigin`,
+    `date` (ISO-8601 upload time at the origin tracker, hour-rounded) and
+    `lastSeen` (crawler observation time); there is no `origin` field.
     """
     items = []
     url = "https://api.knaben.org/v1"
@@ -288,6 +489,8 @@ def fetch_knaben(query: str) -> list[dict]:
                         "title": hit.get("title", ""),
                         "size": int(hit.get("bytes") or 0),
                         "seeders": seeders,
+                        "posted": parse_iso_date(hit.get("date")),
+                        "seen": parse_iso_date(hit.get("lastSeen")),
                         "source": f"Knaben({origin})",
                         "magnet": magnet,
                     }
@@ -302,7 +505,9 @@ def fetch_apibay(query: str) -> list[dict]:
     Query The Pirate Bay public JSON endpoint (apibay.org) as a Western catalog
     fallback. API contract (probed live): multi-word queries MUST be `+`-joined
     (quote_plus) — `%20` always returns the "No results returned" dummy object
-    whose `id` is "0", checked below.
+    whose `id` is "0", checked below. Each hit carries `added` (Unix epoch
+    seconds: the TPB upload time, i.e. the true posted date) alongside `status`/
+    `username`/`imdb`/`category`, which are ignored.
     """
     items = []
     url = f"https://apibay.org/q.php?q={urllib.parse.quote_plus(query)}"
@@ -321,6 +526,8 @@ def fetch_apibay(query: str) -> list[dict]:
                             "title": title,
                             "size": int(hit.get("size", 0) or 0),
                             "seeders": int(hit.get("seeders", 0) or 0),
+                            "posted": parse_epoch(hit.get("added")),
+                            "seen": None,
                             "source": "APIBay",
                             "magnet": f"magnet:?xt=urn:btih:{info_hash}&dn={urllib.parse.quote(title)}",
                         }
@@ -340,11 +547,10 @@ def main() -> None:
             pass
 
     parser = argparse.ArgumentParser(
-        description="Search public indexers for high-quality 1080p x265 encodes and copy the best magnet for PikPak."
+        description="Search public indexers for high-quality 1080p x265 encodes (2160p/720p surface only as labeled fallbacks), pick a result by number, and copy its magnet for PikPak."
     )
     parser.add_argument("query", nargs="*", help="Movie or TV show title (Chinese or English)")
     parser.add_argument("--tv", action="store_true", help="Disable the minimum size gate for episodes/season packs")
-    parser.add_argument("--pick", action="store_true", help="Interactively choose which rank's magnet to copy (default: Rank 1)")
     args = parser.parse_args()
 
     keyword = " ".join(args.query).strip()
@@ -373,7 +579,9 @@ def main() -> None:
         for future in concurrent.futures.as_completed(futures):
             raw_results.extend(future.result())
 
-    # Deduplicate by InfoHash and merge metadata (retaining max byte size and highest seeder count)
+    # Deduplicate by InfoHash and merge metadata: max byte size, max seeder
+    # count, earliest posted date (closest to the true upload moment across
+    # sources), latest crawler sighting for the liveness fallback.
     merged: dict[str, dict] = {}
     for item in raw_results:
         info_hash = item["hash"]
@@ -385,48 +593,84 @@ def main() -> None:
             if item["seeders"] > merged[info_hash]["seeders"]:
                 merged[info_hash]["seeders"] = item["seeders"]
                 merged[info_hash]["source"] = f"{merged[info_hash]['source']}+{item['source']}"
+            if item.get("posted") and (
+                not merged[info_hash].get("posted") or item["posted"] < merged[info_hash]["posted"]
+            ):
+                merged[info_hash]["posted"] = item["posted"]
+            if item.get("seen") and (
+                not merged[info_hash].get("seen") or item["seen"] > merged[info_hash]["seen"]
+            ):
+                merged[info_hash]["seen"] = item["seen"]
 
-    ranked: list[dict] = []
+    # 1080p-first ranking: preferred holds the 1080p target profile (plus
+    # unmarked titles); explicit non-1080p releases drop into a fallback
+    # bucket ranked strictly below every preferred pick. Fallback viability
+    # is judged on the pre-penalty score so decent 2160p/720p encodes remain
+    # visible as last resorts for niche titles with no viable 1080p release.
+    preferred: list[dict] = []
+    fallback: list[dict] = []
     for item in merged.values():
         if not is_relevant(item["title"], keyword):
             continue
         effective_seeders = max(item["seeders"], 0)
-        score, tag = score_release(item["title"], item["size"], effective_seeders)
-        if score > 0:
+        score, tag, res = score_release(item["title"], item["size"], effective_seeders)
+        if res in RESOLUTION_PENALTY:
+            if score - RESOLUTION_PENALTY[res] > 0:
+                item["score"] = score
+                item["tag"] = f"{tag} [{res} fallback]"
+                fallback.append(item)
+        elif score > 0:
             item["score"] = score
             item["tag"] = tag
-            ranked.append(item)
+            preferred.append(item)
 
-    ranked.sort(key=lambda x: x["score"], reverse=True)
-    top_hits = ranked[:TOP_N]
+    preferred.sort(key=lambda x: x["score"], reverse=True)
+    fallback.sort(key=lambda x: x["score"], reverse=True)
+    top_hits = preferred[:TOP_N]
+    if len(top_hits) < TOP_N:
+        top_hits += fallback[: TOP_N - len(top_hits)]
+    n_preferred = min(len(preferred), TOP_N)
 
     if not top_hits:
         print("No matching releases found above threshold. Try lowering MIN_SIZE_GB or using an alternate title.")
         return
 
     for idx, release in enumerate(top_hits, 1):
+        if idx == n_preferred + 1:
+            print(
+                "---- Non-1080p fallbacks: consider only when no viable "
+                "1080p release exists above ----\n"
+            )
         size_gb = release["size"] / (1024**3)
         size_str = f"{size_gb:.2f} GB" if size_gb > 0 else "Unknown Size"
         seed_str = str(release["seeders"]) if release["seeders"] >= 0 else "N/A"
+        posted = release.get("posted")
+        if posted:
+            posted_str = f"{posted:%Y-%m-%d} ({age_str(posted)})"
+        elif release.get("seen"):
+            seen = release["seen"]
+            posted_str = f"n/a (DHT seen {seen:%Y-%m-%d}, {age_str(seen)})"
+        else:
+            posted_str = "n/a"
         print(
             f"[{idx}] Score: {release['score']} | {release['tag']} | "
-            f"{size_str} | Seeders: {seed_str} | Source: {release['source']}"
+            f"{size_str} | Seeders: {seed_str} | Posted: {posted_str} | Source: {release['source']}"
         )
-        print(f"    Title : {release['title']}")
-        print(f"    Magnet: {release['magnet'][:85]}...\n")
+        print(f"    Title : {release['title']}\n")
 
     chosen = 0
-    if args.pick:
+    while True:
         try:
-            raw = input(f"Select rank to copy [1-{len(top_hits)}] (default 1): ").strip()
-            if raw:
-                candidate = int(raw)
-                if 1 <= candidate <= len(top_hits):
-                    chosen = candidate - 1
-                else:
-                    print(f"[WARN] Rank out of range; falling back to Rank 1.")
+            raw = input(f"Select rank to copy [1-{len(top_hits)}] (Enter = 1): ").strip()
         except (EOFError, KeyboardInterrupt):
-            chosen = 0
+            print("\n[INFO] Selection aborted; nothing copied.")
+            return
+        if not raw:
+            break
+        if raw.isdigit() and 1 <= int(raw) <= len(top_hits):
+            chosen = int(raw) - 1
+            break
+        print(f"[WARN] Enter a number between 1 and {len(top_hits)}.")
 
     try:
         import pyperclip
